@@ -1,0 +1,755 @@
+// ====== TIMBRE RTC
+//--BIBLIOTECAS
+#include <Wire.h>               // Bus I2C (comunicación de dos hilos)
+#include <LiquidCrystal_I2C.h>  // Control del LCD a través de I2C
+#include <Keypad.h>             // Lectura de teclados matriciales
+#include <EEPROM.h>             // Memoria no volátil para persistir configuración
+
+// ---------- LCD (I2C) ----------
+#define LCD_ADDR 0x27     // Dirección del expansor I2C del LCD (algunos módulos usan 0x3F)
+#define LCD_COLS 16       // Número de columnas del LCD
+#define LCD_ROWS 2        // Número de filas del LCD
+LiquidCrystal_I2C lcd(LCD_ADDR, LCD_COLS, LCD_ROWS); // Instancia del LCD con dirección y tamaño
+
+// Pines I2C en ESP32/ESP8266 (en AVR se usan pines fijos del hardware)
+#if defined(ESP32)
+  #define I2C_SDA 21
+  #define I2C_SCL 22
+#elif defined(ESP8266)
+  #define I2C_SDA D2
+  #define I2C_SCL D1
+#endif
+
+// ---------- Keypad 4x4 ----------
+const byte ROWS = 4, COLS = 4;  // Dimensiones del teclado
+// Mapa de teclas tal como aparecerán al leerlas
+char keys[ROWS][COLS] = {
+  {'1','2','3','A'},
+  {'4','5','6','B'},
+  {'7','8','9','C'},
+  {'*','0','#','D'}
+};
+// Pines conectados a las filas (salidas/entradas según la librería)
+byte rowPins[ROWS] = {9, 8, 7, 6};
+// Pines conectados a las columnas
+byte colPins[COLS] = {13, A0, A1, A2};
+// Crea el objeto Keypad con el mapa y los pines
+Keypad keypad = Keypad(makeKeymap(keys), rowPins, colPins, ROWS, COLS);
+
+// ---------- Buzzer ----------
+const int BUZZ = 10; // Pin del zumbador (usaremos tone/noTone para sonar sin bloquear)
+
+// ---------- Configuración de alarmas ----------
+const int MAX_ALARMS = 8;  // Límite de alarmas que manejaremos
+// Modos de repetición para cada alarma
+enum RepeatMode : uint8_t {
+  DAILY = 0,     // Suena todos los días
+  WEEKDAYS = 1,  // Suena solo de lunes a viernes
+  ONCE = 2       // Suena una única fecha específica
+};
+
+// Estructura que representa una alarma completa
+struct Alarm {
+  byte hour;         // Hora (0-23). Valor 255 = no configurada/libre
+  byte minute;       // Minuto (0-59)
+  bool enabled;      // Si la alarma está activa o no
+  uint8_t repeat;    // Modo de repetición (RepeatMode)
+  byte day;          // Día (1-31) si repeat==ONCE, ignorado si no
+  byte month;        // Mes (1-12) si repeat==ONCE, ignorado si no
+  byte year2;        // Año en formato AA (0-99) -> interpretado como 2000+AA
+};
+
+// Array de alarmas en RAM
+Alarm alarms[MAX_ALARMS];
+// Duración del timbre en segundos (configurable por el usuario)
+int durSec = 5;
+
+// EEPROM layout
+// Direcciones base en EEPROM para almacenar configuración
+const int EE_MAGIC = 0;    // Byte "firma" para saber el formato/versión del layout
+const int EE_DUR_S = 1;    // Byte para guardar la duración del timbre
+
+// Firmas de versión del layout guardado
+const byte MAGIC_VAL_NEW = 0xC1; // Nuevo: 8 bytes por alarma (HH,MM,EN,REP,DD,MM,AA,RSV)
+const byte MAGIC_VAL_OLD = 0xB7; // Viejo: 3 bytes por alarma (HH,MM,EN)
+
+// Offsets y tamaños para el layout nuevo
+const int EE_ALARMS_START_NEW = 2; // A partir del byte 2 inician las alarmas
+const int BYTES_PER_ALARM_NEW = 8; // Tamaño de cada registro de alarma en EEPROM
+
+//  Reloj (fecha y hora) 
+// Variables de tiempo mantenidas por software usando millis()
+unsigned long lastTick = 0;  // Marca del último "tick" de 1 segundo
+int h = 7, m = 59, s = 50;   // Hora inicial
+int dd = 25, mo = 10, yy = 25; // Fecha inicial: 25/10/2025
+int dow = 6; // Día de la semana: 0=Dom,1=Lun,...,6=Sab.
+
+// Para evitar sonar dos veces en el mismo minuto (al segundo 0)
+bool firedAlarms[MAX_ALARMS] = {false};
+
+// ---------- UI state ----------
+// Estados de la interfaz/flujo
+enum Mode { 
+  NORMAL,       // Pantalla principal (reloj + estado)
+  SET_TIME,     // Modo para configurar hora HHMM
+  MENU_ALARM,   // Menú para navegar por las alarmas
+  EDIT_ALARM,   // Edición de hora/repetición/fecha única de una alarma
+  SET_DUR,      // Configurar duración del timbre (1-30 s)
+  SET_DATE      // Configurar fecha actual DDMMAA
+};
+Mode mode = NORMAL;            // Estado actual
+String buffer = "";            // Buffer de entrada de dígitos desde el keypad
+int selectedAlarm = 0;         // Índice de la alarma seleccionada en menús
+unsigned long lastInteraction = 0; // Marca la última vez que se pulsó una tecla (para auto-retorno)
+
+// Timbre QUE NO SE BLOQUEAA
+// Flags y tiempos para sonar "en paralelo" al loop principal
+bool ringing = false;
+unsigned long ringUntil = 0;
+
+// Inicia el timbre por 'ms' milisegundos y muestra un mensaje en la línea 2
+void startRing(unsigned long ms, const char* msg = "Sonando...") {
+  tone(BUZZ, 1000);          // Genera una onda de 1kHz sin bloquear
+  ringing = true;            // Marca que estamos sonando
+  ringUntil = millis() + ms; // Tiempo futuro en el que debemos apagar
+  lcdLine2(msg);             // Mensaje informativo en LCD
+}
+
+// Detiene el zumbador y limpia el flag
+void stopRing() {
+  noTone(BUZZ);
+  ringing = false;
+}
+
+// --------- Helpers LCD ----------
+// Helpers para limpiar y escribir en líneas fijas del LCD
+void lcdClear() { lcd.clear(); }
+
+// Escribe en la primer loinea
+void lcdLine1(const char* msg) {
+  lcd.setCursor(0, 0);
+  lcd.print("                "); // 16 espacios para limpiar la línea
+  lcd.setCursor(0, 0);
+  lcd.print(msg);                // Escribe el texto
+}
+
+// Escribe en la línea segunda linea borrando antes
+void lcdLine2(const char* msg) {
+  lcd.setCursor(0, 1);
+  lcd.print("                ");
+  lcd.setCursor(0, 1);
+  lcd.print(msg);
+}
+
+// Muestra fecha/hora con formato "DD/MM/AA HH:MM:SS" en la línea 1
+void showClock() {
+  char line[17]; // 16 chars + terminador
+  snprintf(line, sizeof(line), "%02d/%02d/%02d %02d:%02d:%02d", dd, mo, yy, h, m, s);
+  lcdLine1(line);
+}
+
+// Cuenta cuántas alarmas existen (configuradas) y cuántas están activas
+void countActiveAlarms(int &active, int &total) {
+  active = 0;
+  total = 0;
+  for (int i = 0; i < MAX_ALARMS; i++) {
+    if (alarms[i].hour < 24) {  // hour==255 => slot libre/no configurado
+      total++;
+      if (alarms[i].enabled) active++;
+    }
+  }
+}
+
+// Muestra en la línea 2: "Alms X/Y DurZs" (resumen de estado)
+void showStatus() {
+  int active, total;
+  countActiveAlarms(active, total);
+  char msg[17];
+  snprintf(msg, sizeof(msg), "Alms %d/%d Dur%ds", active, total, durSec);
+  lcdLine2(msg);
+}
+
+// --------- Calendario / fecha ----------
+// Devuelve true si el año (2000+AA) es bisiesto
+bool isLeap(int y2000) {
+  int y = 2000 + y2000;
+  return ((y % 4 == 0) && (y % 100 != 0)) || (y % 400 == 0);
+}
+
+// Días de un mes dado considerando febrero y bisiestos
+int daysInMonth(int m, int y2000) {
+  switch (m) {
+    case 1: case 3: case 5: case 7: case 8: case 10: case 12: return 31;
+    case 4: case 6: case 9: case 11: return 30;
+    case 2: return isLeap(y2000) ? 29 : 28;
+  }
+  return 30; // fallback
+}
+
+// Cálculo del día de la semana con Zeller
+// Retorna 0=Dom,1=Lun,...,6=Sab
+int calcDOW(int d, int m, int y2000) {
+  int y = 2000 + y2000;
+  int q = d;
+  int mm = m;
+  int K = y % 100;
+  int J = y / 100;
+  if (mm <= 2) { mm += 12; y--; K = y % 100; J = y / 100; }
+  int h = (q + (13*(mm + 1))/5 + K + K/4 + J/4 + 5*J) % 7;
+  int dow = ((h + 6) % 7); // Ajuste para que 0=Dom
+  return dow;
+}
+
+// Avanza la fecha un día y rota el día de la semana
+void advanceOneDay() {
+  dd++;
+  if (dd > daysInMonth(mo, yy)) {
+    dd = 1; mo++;
+    if (mo > 12) { mo = 1; yy = (yy + 1) % 100; } // Avanza año AA
+  }
+  dow = (dow + 1) % 7;
+}
+
+// --------- EEPROM ----------
+// Guarda firma, duración y todas las alarmas en el layout NUEVO
+void saveEEPROM() {
+  EEPROM.update(EE_MAGIC, MAGIC_VAL_NEW); // Firma de versión
+  EEPROM.update(EE_DUR_S, durSec);        // Duración del timbre
+
+  int addr = EE_ALARMS_START_NEW;         // Comienzo de alarmas
+  for (int i = 0; i < MAX_ALARMS; i++) {
+    EEPROM.update(addr++, alarms[i].hour);
+    EEPROM.update(addr++, alarms[i].minute);
+    EEPROM.update(addr++, alarms[i].enabled ? 1 : 0);
+    EEPROM.update(addr++, alarms[i].repeat);
+    EEPROM.update(addr++, alarms[i].day);
+    EEPROM.update(addr++, alarms[i].month);
+    EEPROM.update(addr++, alarms[i].year2);
+    EEPROM.update(addr++, 0x00); // reservado para futura expansión
+  }
+}
+
+// Migra desde el layout VIEJO (HH,MM,EN) al NUEVO asumiendo repetición DIARIA
+void migrateFromOldLayout() {
+  int addrOld = 2; // En el layout viejo, las alarmas empezaban en 2
+  for (int i = 0; i < MAX_ALARMS; i++) {
+    byte hh = EEPROM.read(addrOld++);
+    byte mm = EEPROM.read(addrOld++);
+    bool en = EEPROM.read(addrOld++) == 1;
+
+    // Sanea valores y marca 255 si la hora no es válida
+    alarms[i].hour    = (hh <= 23) ? hh : (byte)255;
+    alarms[i].minute  = (mm <= 59) ? mm : 0;
+    alarms[i].enabled = en && (alarms[i].hour <= 23);
+    alarms[i].repeat  = DAILY; // Por defecto en migración
+    alarms[i].day = 1; alarms[i].month = 1; alarms[i].year2 = 25; // Fecha de relleno
+  }
+  saveEEPROM(); // Guarda ya en formato nuevo
+}
+
+// Carga configuración desde EEPROM según firma; migra si es necesario; inicializa si no hay datos
+void loadEEPROM() {
+  byte mg = EEPROM.read(EE_MAGIC); // Lee firma
+
+  if (mg == MAGIC_VAL_NEW) { // Layout nuevo
+    durSec = constrain(EEPROM.read(EE_DUR_S), 1, 30); // Sanea 1..30
+    int addr = EE_ALARMS_START_NEW;
+    for (int i = 0; i < MAX_ALARMS; i++) {
+      alarms[i].hour   = EEPROM.read(addr++);
+      alarms[i].minute = EEPROM.read(addr++);
+      alarms[i].enabled= EEPROM.read(addr++) == 1;
+      alarms[i].repeat = EEPROM.read(addr++);
+      alarms[i].day    = EEPROM.read(addr++);
+      alarms[i].month  = EEPROM.read(addr++);
+      alarms[i].year2  = EEPROM.read(addr++);
+      addr++; // salta reservado
+
+      // Saneos extra para evitar basura EEPROM
+      if (alarms[i].hour > 23) alarms[i].hour = 255;
+      if (alarms[i].minute > 59) alarms[i].minute = 0;
+      if (alarms[i].repeat > ONCE) alarms[i].repeat = DAILY;
+      if (alarms[i].day == 0 || alarms[i].day > 31) alarms[i].day = 1;
+      if (alarms[i].month == 0 || alarms[i].month > 12) alarms[i].month = 1;
+    }
+  } else if (mg == MAGIC_VAL_OLD) { // Layout viejo -> migrar
+    durSec = constrain(EEPROM.read(EE_DUR_S), 1, 30);
+    migrateFromOldLayout();
+  } else { // Sin firma válida -> inicializa por primera vez
+    durSec = 5;
+    for (int i = 0; i < MAX_ALARMS; i++) {
+      alarms[i].hour = 255;        // Marca como libre
+      alarms[i].minute = 0;
+      alarms[i].enabled = false;
+      alarms[i].repeat = DAILY;
+      alarms[i].day = 1; alarms[i].month = 1; alarms[i].year2 = 25;
+    }
+    saveEEPROM();
+  }
+}
+
+// --------- Lógica de disparo con repetición ----------
+// Comprueba si hoy coincide con la fecha única almacenada en la alarma
+bool dateMatchesOnce(const Alarm& a) {
+  return (a.day == dd && a.month == mo && a.year2 == yy);
+}
+
+// Indica si el modo de repetición permite disparar hoy
+bool repeatAllowsToday(const Alarm& a) {
+  if (a.repeat == DAILY)    return true;                // Siempre
+  if (a.repeat == WEEKDAYS) return (dow >= 1 && dow <= 5); // Lunes(1) a Viernes(5)
+  if (a.repeat == ONCE)     return dateMatchesOnce(a);  // Solo ese día
+  return true;
+}
+
+// Tarea posterior a sonar: para ONCE, desactiva y persiste para no repetirse
+void afterAlarmFired(Alarm& a) {
+  if (a.repeat == ONCE) {
+    a.enabled = false;
+    saveEEPROM();
+  }
+}
+
+// Recorre todas las alarmas y dispara cuando coincide HH:MM y s==0, respetando repetición
+void checkAlarms() {
+  for (int i = 0; i < MAX_ALARMS; i++) {
+    if (alarms[i].hour == h && alarms[i].minute == m && 
+        alarms[i].enabled && s == 0 && !firedAlarms[i] &&
+        repeatAllowsToday(alarms[i])) {
+
+      firedAlarms[i] = true;              // Evita doble disparo en el mismo minuto
+      char msg[17];
+      snprintf(msg, sizeof(msg), "Alarma %d!", i + 1);
+      lcdLine2(msg);                       // Feedback en pantalla
+      startRing((unsigned long)durSec * 1000UL, "Sonando..."); // Sonar sin bloquear
+      afterAlarmFired(alarms[i]);          // Post-proceso (apaga si era única)
+    }
+  }
+}
+
+// Limpia todas las banderas de "ya sonó" (se hace al cambiar de minuto)
+void resetFiredFlags() {
+  for (int i = 0; i < MAX_ALARMS; i++) firedAlarms[i] = false;
+}
+
+// ---------- setup ----------
+// Inicialización de pines, I2C, LCD, DOW, EEPROM y primera pantalla
+void setup() {
+  pinMode(BUZZ, OUTPUT); // Pin del buzzer como salida
+
+  // Inicializa I2C según plataforma
+  #if defined(ESP32) || defined(ESP8266)
+    Wire.begin(I2C_SDA, I2C_SCL);
+  #else
+    Wire.begin(); // AVR: UNO/Nano -> SDA=A4, SCL=A5 | MEGA -> SDA=20, SCL=21
+  #endif
+
+  // Inicializa el LCD I2C
+  lcd.init();
+  lcd.backlight();
+  lcd.clear();
+
+  // Calcula el día de la semana coherente con la fecha inicial
+  dow = calcDOW(dd, mo, yy);
+
+  loadEEPROM();   // Carga (o migra) configuración persistida
+
+  showClock();    // Muestra hora/fecha en línea 1
+  showStatus();   // Muestra resumen en línea 2
+  lastInteraction = millis(); // Marca de actividad para auto-retorno
+}
+
+// ---------- loop ----------
+// Bucle principal: controla fin de timbre, actualiza reloj, dispara alarmas,
+// maneja auto-retorno y procesa teclado según el "mode"
+void loop() {
+  // 0) Finalizar timbre no bloqueante cuando llegue su tiempo
+  if (ringing && (long)(millis() - ringUntil) >= 0) {
+    stopRing();
+    showStatus(); // Refresca estado al terminar de sonar
+  }
+
+  // 1) Actualizar reloj: "catch-up" si hubo retardos (no asume que loop tarda <1s)
+  bool ticked = false;
+  while (millis() - lastTick >= 1000) { // Puede iterar varias veces si se atrasó
+    lastTick += 1000;
+    s++;
+    if (s >= 60) { 
+      s = 0; 
+      m++; 
+      resetFiredFlags(); // Nuevo minuto -> se pueden disparar alarmas otra vez
+    }
+    if (m >= 60) { 
+      m = 0; 
+      h++; 
+    }
+    if (h >= 24) { 
+      h = 0; 
+      advanceOneDay(); // Al pasar medianoche, avanza fecha/dow
+    }
+    ticked = true;
+  }
+  if (ticked && mode == NORMAL) {
+    showClock();   // Solo repintamos reloj si cambió el segundo y estamos en NORMAL
+  }
+
+  // 2) Verificar alarmas (solo cuando estamos en la pantalla principal)
+  if (mode == NORMAL) checkAlarms();
+
+  // 3) Auto-retorno a NORMAL después de 30s sin pulsaciones en otros menús
+  if (mode != NORMAL && millis() - lastInteraction > 30000) {
+    mode = NORMAL;
+    showClock();
+    showStatus();
+  }
+
+  // 4) Procesar teclado: lee una tecla (si no hay, sale rápido)
+  char k = keypad.getKey();
+  if (!k) { delay(5); return; } // Pequeña espera para reducir jitter/CPU
+  lastInteraction = millis();   // Actualiza última interacción
+
+  // Si el timbre está sonando, '*' lo cancela inmediatamente
+  if (ringing && k == '*') {
+    stopRing();
+    lcdLine2("Timbre cancelado");
+    delay(400);
+    showStatus();
+    return;
+  }
+
+  // ========== MODO NORMAL ==========
+  if (mode == NORMAL) {
+    if (k == '#') {
+      // Disparo manual del timbre por la duración configurada
+      startRing((unsigned long)durSec * 1000UL, "Timbre manual");
+    } 
+    else if (k == 'A') {
+      // Entrar a configurar hora actual HHMM
+      mode = SET_TIME;
+      buffer = "";
+      lcdLine1("Config hora:");
+      lcdLine2("HHMM D=OK *=Salir");
+    }
+    else if (k == 'B') {
+      // Entrar al menú de alarmas y seleccionar la primera
+      mode = MENU_ALARM;
+      selectedAlarm = 0;
+      char l1[17], l2[17];
+      snprintf(l1, sizeof(l1), "Alarma %d:", selectedAlarm + 1);
+      if (alarms[selectedAlarm].hour < 24) {
+        // Determina el texto de modo de repetición
+        const char* r = (alarms[selectedAlarm].repeat==DAILY)?"DIA":
+                        (alarms[selectedAlarm].repeat==WEEKDAYS)?"LAB":"1VEZ";
+        // Si es única, muestra también la fecha; si no, ON/OFF
+        if (alarms[selectedAlarm].repeat==ONCE) {
+          snprintf(l2, sizeof(l2), "%02d:%02d %s %02d/%02d", 
+                   alarms[selectedAlarm].hour, alarms[selectedAlarm].minute,
+                   r, alarms[selectedAlarm].day, alarms[selectedAlarm].month);
+        } else {
+          snprintf(l2, sizeof(l2), "%02d:%02d %s %s", 
+                   alarms[selectedAlarm].hour, alarms[selectedAlarm].minute,
+                   r, (alarms[selectedAlarm].enabled ? "ON":"OFF"));
+        }
+      } else {
+        snprintf(l2, sizeof(l2), "-- No config --");
+      }
+      lcdLine1(l1);
+      lcdLine2(l2);
+    }
+    else if (k == 'C') {
+      // Entrar a configurar duración del timbre
+      mode = SET_DUR;
+      buffer = "";
+      lcdLine1("Duracion timbre:");
+      lcdLine2("Seg(1-30) D=OK");
+    }
+    else if (k == 'D') {
+      // Poner segundos a cero (útil para pruebas y sincronización visual)
+      s = 0;
+      showClock();
+    }
+    else if (k == '9') {
+      // Entrar a configurar fecha actual DDMMAA
+      mode = SET_DATE;
+      buffer = "";
+      lcdLine1("Config fecha:");
+      lcdLine2("DDMMAA D=OK *Salir");
+    }
+  }
+  
+  // ========== CONFIGURAR HORA ACTUAL ==========
+  else if (mode == SET_TIME) {
+    if (k == '*') {
+      // Cancelar y volver
+      mode = NORMAL; showClock(); showStatus();
+    }
+    else if (k >= '0' && k <= '9' && buffer.length() < 4) {
+      // Acumula HHMM
+      buffer += k;
+      String msg = "HHMM: " + buffer;
+      lcdLine2(msg.c_str());
+    }
+    else if (k == 'D' && buffer.length() == 4) {
+      // Confirmar: parsea y valida hora
+      int hh = (buffer[0]-'0')*10 + (buffer[1]-'0');
+      int mm = (buffer[2]-'0')*10 + (buffer[3]-'0');
+      if (hh>=0 && hh<=23 && mm>=0 && mm<=59) {
+        h = hh; m = mm; s = 0;
+        mode = NORMAL; showClock(); showStatus();
+      } else {
+        lcdLine2("Hora invalida!");
+        delay(1000);
+        lcdLine2("HHMM D=OK *=Salir");
+        buffer = "";
+      }
+    }
+  }
+
+  // ========== CONFIGURAR FECHA ACTUAL ==========
+  else if (mode == SET_DATE) {
+    if (k == '*') {
+      // Cancelar y volver
+      mode = NORMAL; showClock(); showStatus();
+    }
+    else if (k >= '0' && k <= '9' && buffer.length() < 6) {
+      // Acumula DDMMAA
+      buffer += k;
+      String msg = "DDMMAA: " + buffer;
+      lcdLine2(msg.c_str());
+    }
+    else if (k == 'D' && (buffer.length() == 6)) {
+      // Confirmar: parsea y valida fecha real (considera bisiesto)
+      int d = (buffer[0]-'0')*10 + (buffer[1]-'0');
+      int mo_ = (buffer[2]-'0')*10 + (buffer[3]-'0');
+      int y2 = (buffer[4]-'0')*10 + (buffer[5]-'0');
+      if (mo_>=1 && mo_<=12 && d>=1 && d<=daysInMonth(mo_, y2)) {
+        dd = d; mo = mo_; yy = y2;
+        dow = calcDOW(dd, mo, yy); // Recalcula día de la semana
+        mode = NORMAL; showClock(); showStatus();
+      } else {
+        lcdLine2("Fecha invalida!");
+        delay(1000);
+        lcdLine2("DDMMAA D=OK *Salir");
+        buffer = "";
+      }
+    }
+  }
+  
+  // ========== MENÚ DE ALARMAS ==========
+  else if (mode == MENU_ALARM) {
+    if (k == '*') {
+      // Salir a NORMAL
+      mode = NORMAL; showClock(); showStatus();
+    }
+    else if (k == '2' || k == '8') {  // Navegar: '2' arriba, '8' abajo
+      if (k == '2' && selectedAlarm > 0) selectedAlarm--;
+      if (k == '8' && selectedAlarm < MAX_ALARMS - 1) selectedAlarm++;
+      // Redibuja cabecera y detalle de la alarma seleccionada
+      char l1[17], l2[17];
+      snprintf(l1, sizeof(l1), "Alarma %d:", selectedAlarm + 1);
+      if (alarms[selectedAlarm].hour < 24) {
+        const char* r = (alarms[selectedAlarm].repeat==DAILY)?"DIA":
+                        (alarms[selectedAlarm].repeat==WEEKDAYS)?"LAB":"1VEZ";
+        if (alarms[selectedAlarm].repeat==ONCE) {
+          snprintf(l2, sizeof(l2), "%02d:%02d %s %02d/%02d",
+                   alarms[selectedAlarm].hour, alarms[selectedAlarm].minute,
+                   r, alarms[selectedAlarm].day, alarms[selectedAlarm].month);
+        } else {
+          snprintf(l2, sizeof(l2), "%02d:%02d %s %s",
+                   alarms[selectedAlarm].hour, alarms[selectedAlarm].minute,
+                   r, (alarms[selectedAlarm].enabled ? "ON":"OFF"));
+        }
+      } else {
+        snprintf(l2, sizeof(l2), "-- No config --");
+      }
+      lcdLine1(l1);
+      lcdLine2(l2);
+    }
+    else if (k == 'A') {  // Ir a edición de la alarma actual
+      mode = EDIT_ALARM;
+      buffer = "";
+      char l1[17];
+      snprintf(l1, sizeof(l1), "Editar Alm %d:", selectedAlarm + 1);
+      lcdLine1(l1);
+      lcdLine2("HHMM D=OK B=Modo"); // Primero pide hora; 'B' cambiará el modo
+    }
+    else if (k == 'C') {  // Toggle ON/OFF si la alarma está configurada
+      if (alarms[selectedAlarm].hour < 24) {
+        alarms[selectedAlarm].enabled = !alarms[selectedAlarm].enabled;
+        saveEEPROM(); // Persiste el cambio
+        // Muestra el estado actualizado
+        char l2[17];
+        const char* r = (alarms[selectedAlarm].repeat==DAILY)?"DIA":
+                        (alarms[selectedAlarm].repeat==WEEKDAYS)?"LAB":"1VEZ";
+        if (alarms[selectedAlarm].repeat==ONCE) {
+          snprintf(l2, sizeof(l2), "%02d:%02d %s %02d/%02d",
+                   alarms[selectedAlarm].hour, alarms[selectedAlarm].minute,
+                   r, alarms[selectedAlarm].day, alarms[selectedAlarm].month);
+        } else {
+          snprintf(l2, sizeof(l2), "%02d:%02d %s %s",
+                   alarms[selectedAlarm].hour, alarms[selectedAlarm].minute,
+                   r, (alarms[selectedAlarm].enabled ? "ON":"OFF"));
+        }
+        lcdLine2(l2);
+      }
+    }
+  }
+  
+  // ========== EDITAR ALARMA ==========
+  else if (mode == EDIT_ALARM) {
+    if (k == '*') {
+      // Vuelve al menú de alarmas mostrando el estado actual
+      mode = MENU_ALARM;
+      char l1[17], l2[17];
+      snprintf(l1, sizeof(l1), "Alarma %d:", selectedAlarm + 1);
+      if (alarms[selectedAlarm].hour < 24) {
+        const char* r = (alarms[selectedAlarm].repeat==DAILY)?"DIA":
+                        (alarms[selectedAlarm].repeat==WEEKDAYS)?"LAB":"1VEZ";
+        if (alarms[selectedAlarm].repeat==ONCE) {
+          snprintf(l2, sizeof(l2), "%02d:%02d %s %02d/%02d",
+                   alarms[selectedAlarm].hour, alarms[selectedAlarm].minute,
+                   r, alarms[selectedAlarm].day, alarms[selectedAlarm].month);
+        } else {
+          snprintf(l2, sizeof(l2), "%02d:%02d %s %s",
+                   alarms[selectedAlarm].hour, alarms[selectedAlarm].minute,
+                   r, (alarms[selectedAlarm].enabled ? "ON":"OFF"));
+        }
+      } else {
+        snprintf(l2, sizeof(l2), "-- No config --");
+      }
+      lcdLine1(l1); lcdLine2(l2);
+    }
+    // Captura de hora HHMM para esta alarma
+    else if (k >= '0' && k <= '9' && buffer.length() < 4) {
+      buffer += k;
+      String msg = "HHMM: " + buffer;
+      lcdLine2(msg.c_str());
+    }
+    else if (k == 'D' && buffer.length() == 4) {
+      // Valida y aplica la hora nueva; habilita la alarma
+      int hh = (buffer[0]-'0')*10 + (buffer[1]-'0');
+      int mm = (buffer[2]-'0')*10 + (buffer[3]-'0');
+      if (hh>=0 && hh<=23 && mm>=0 && mm<=59) {
+        alarms[selectedAlarm].hour = hh;
+        alarms[selectedAlarm].minute = mm;
+        alarms[selectedAlarm].enabled = true;
+        saveEEPROM();
+        mode = MENU_ALARM; // Vuelve al menú mostrando el resumen
+        char l1[17], l2[17];
+        snprintf(l1, sizeof(l1), "Alarma %d:", selectedAlarm + 1);
+        const char* r = (alarms[selectedAlarm].repeat==DAILY)?"DIA":
+                        (alarms[selectedAlarm].repeat==WEEKDAYS)?"LAB":"1VEZ";
+        if (alarms[selectedAlarm].repeat==ONCE) {
+          snprintf(l2, sizeof(l2), "%02d:%02d %s %02d/%02d",
+                   hh, mm, r, alarms[selectedAlarm].day, alarms[selectedAlarm].month);
+        } else {
+          snprintf(l2, sizeof(l2), "%02d:%02d %s ON", hh, mm, r);
+        }
+        lcdLine1(l1); lcdLine2(l2);
+      } else {
+        // Hora inválida -> mensaje y reinicia la captura
+        lcdLine2("Hora invalida!");
+        delay(1000);
+        lcdLine2("HHMM D=OK B=Modo");
+        buffer = "";
+      }
+    }
+    // Cambio del modo de repetición (rota DAILY->WEEKDAYS->ONCE->DAILY)
+    else if (k == 'B') {
+      alarms[selectedAlarm].repeat = (alarms[selectedAlarm].repeat + 1) % 3;
+      if (alarms[selectedAlarm].repeat == ONCE) {
+        // Si pasa a "única vez", pide fecha DDMMAA en un mini bucle modal
+        buffer = "";
+        lcdLine1("Fecha unica:");
+        lcdLine2("DDMMAA D=OK");
+        // Pequeño "sub-loop" para capturar fecha sin salir de EDIT_ALARM
+        while (true) {
+          char kk = keypad.getKey();
+          if (!kk) { delay(5); continue; }
+          if (kk == '*') { // Cancelar el cambio de fecha
+            lcdLine1("Editar Alm:");
+            lcdLine2("HHMM D=OK B=Modo");
+            break;
+          }
+          if (kk >= '0' && kk <= '9' && buffer.length() < 6) {
+            buffer += kk;
+            String msg = "DDMMAA: " + buffer;
+            lcdLine2(msg.c_str());
+          } else if (kk == 'D' && buffer.length() == 6) {
+            // Valida la fecha y la guarda en la alarma
+            int d = (buffer[0]-'0')*10 + (buffer[1]-'0');
+            int mo_ = (buffer[2]-'0')*10 + (buffer[3]-'0');
+            int y2 = (buffer[4]-'0')*10 + (buffer[5]-'0');
+            if (mo_>=1 && mo_<=12 && d>=1 && d<=daysInMonth(mo_, y2)) {
+              alarms[selectedAlarm].day = d;
+              alarms[selectedAlarm].month = mo_;
+              alarms[selectedAlarm].year2 = y2;
+              saveEEPROM();
+              lcdLine1("Editar Alm:");
+              lcdLine2("HHMM D=OK B=Modo");
+              break;
+            } else {
+              // Fecha invalida -> reintenta
+              lcdLine2("Fecha invalida!");
+              delay(1000);
+              lcdLine2("DDMMAA D=OK");
+              buffer = "";
+            }
+          }
+        }
+      } else {
+        // Para DAILY o WEEKDAYS solo persiste y muestra feedback breve
+        saveEEPROM();
+        lcdLine2((alarms[selectedAlarm].repeat==DAILY)?"Modo: Diario":
+                 (alarms[selectedAlarm].repeat==WEEKDAYS)?"Modo: Laboral":"Modo: Unico");
+        delay(600);
+        lcdLine2("HHMM D=OK B=Modo");
+      }
+    }
+    // Borrar la alarma actual: marca como libre y persiste
+    else if (k == 'C') {  
+      alarms[selectedAlarm].hour = 255;
+      alarms[selectedAlarm].minute = 0;
+      alarms[selectedAlarm].enabled = false;
+      alarms[selectedAlarm].repeat = DAILY;
+      alarms[selectedAlarm].day = 1;
+      alarms[selectedAlarm].month = 1;
+      alarms[selectedAlarm].year2 = 25;
+      saveEEPROM();
+      mode = MENU_ALARM;
+      char l1[17];
+      snprintf(l1, sizeof(l1), "Alarma %d:", selectedAlarm + 1);
+      lcdLine1(l1);
+      lcdLine2("-- Borrada --");
+      delay(1000);
+      lcdLine2("-- No config --");
+    }
+  }
+  
+  // ========== CONFIGURAR DURACIÓN ==========
+  else if (mode == SET_DUR) {
+    if (k == '*') {
+      // Cancelar y volver
+      mode = NORMAL; showClock(); showStatus();
+    }
+    else if (k >= '0' && k <= '9' && buffer.length() < 2) {
+      // Acumula 1-2 dígitos (1..30)
+      buffer += k;
+      String msg = "Dur: " + buffer + " s";
+      lcdLine2(msg.c_str());
+    }
+    else if (k == 'D' && buffer.length() >= 1) {
+      // Valida rango y guarda en EEPROM
+      int d = buffer.toInt();
+      if (d >= 1 && d <= 30) {
+        durSec = d;
+        saveEEPROM();
+        mode = NORMAL; showClock(); showStatus();
+      } else {
+        lcdLine2("Rango 1-30 s!");
+        delay(1000);
+        lcdLine2("Seg(1-30) D=OK");
+        buffer = "";
+      }
+    }
+  }
+}
