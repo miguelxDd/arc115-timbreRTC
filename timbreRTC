@@ -1,4 +1,12 @@
 // ====== TIMBRE RTC
+// Proyecto: Timbre con RTC-simulado, alarmas y EEPROM
+// Integrantes:
+//   AH18059  AMAYA HERNÁNDEZ  MIGUEL ANTONIO
+//   GB14024  GRANDE BARRERA   BRYAN ARMANDO
+//   CR23036  CASTANEDA ROQUE  MARIO JOSUÉ
+//   RC20087  RIVERA CORTEZ    LUCIA YAMILETH
+// Fecha: 2025
+
 //--BIBLIOTECAS
 #include <Wire.h>               // Bus I2C (comunicación de dos hilos)
 #include <LiquidCrystal_I2C.h>  // Control del LCD a través de I2C
